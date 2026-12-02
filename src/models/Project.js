@@ -16,6 +16,12 @@ const projectSchema = new Schema(
       required: true,
       trim: true,
     },
+    projectType: {
+      type: String,
+      enum: ["proxy", "mock", "tunnel"],
+      required: true,
+      default: "mock",
+    },
     isActive: {
       type: Boolean,
       required: true,
