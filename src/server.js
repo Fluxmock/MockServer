@@ -1,11 +1,18 @@
-import dotenv from "dotenv";
-import app from "./app.js";
-import connectDB from "./config/mongo.js";
-import redisClient from "./config/redis.js";
+import { validateMockEnvironment } from "./config/env.js";
 
-dotenv.config({path: ".env"});
+validateMockEnvironment();
 
-const PORT = process.env.PORT || 9000;
+const [
+  { default: app },
+  { default: connectDB },
+  { default: redisClient },
+] = await Promise.all([
+  import("./app.js"),
+  import("./config/mongo.js"),
+  import("./config/redis.js"),
+]);
+
+const PORT = process.env.PORT;
 
 connectDB().then(() => {
   
@@ -13,8 +20,8 @@ connectDB().then(() => {
     console.log(`Redis ping: ${reply}`);
   });
 
-  app.listen(process.env.PORT || 9000, () => {
-    console.log(`MockServer running on port ${process.env.PORT}`);
+  app.listen(PORT, () => {
+    console.log(`MockServer running on port ${PORT}`);
   });
 })
 .catch((err) => {

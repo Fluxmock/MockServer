@@ -18,10 +18,13 @@ const endpointSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
+      maxlength: 512,
     },
     statusCode: {
       type: Number,
       default: 200,
+      min: 100,
+      max: 599,
     },
     responseHeaders: {
       type: Map,

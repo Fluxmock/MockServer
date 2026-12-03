@@ -1,6 +1,7 @@
+import "./env.js";
 import Redis from "ioredis";
 
-const redisClient = new Redis(process.env.REDIS_URL || "redis://localhost:6379", {
+const redisClient = new Redis(process.env.REDIS_URL, {
   maxRetriesPerRequest: 3,
   // Commands connect on demand. This also keeps pure runtime-rule/cache tests
   // from opening a retrying Redis socket merely by importing a module.
