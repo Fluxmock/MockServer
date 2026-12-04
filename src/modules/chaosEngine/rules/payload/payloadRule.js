@@ -109,7 +109,9 @@ export const applyPayloadRule = async (rule, req, res) => {
   // ── oversizedPayload ──────────────────────────────────────────────────────
   // Sends the real body + a huge padding field to simulate bloated responses
   if (type === "oversizedPayload") {
-    const kb = Number(config.sizeKb ?? 500);
+    // Keep the runtime safe even when older documents predate API validation.
+    const requestedKb = Number(config.sizeKb ?? 500);
+    const kb = Number.isFinite(requestedKb) ? Math.max(1, Math.min(1024, Math.floor(requestedKb))) : 500;
     const bloated = {
       ...resolvedBody,
       __chaos_padding: buildPadding(kb),
