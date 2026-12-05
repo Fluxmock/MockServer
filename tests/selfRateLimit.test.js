@@ -65,3 +65,28 @@ test("fails closed when Redis is unavailable", async () => {
   assert.equal(res.statusCode, 503);
   assert.equal(res.headers["Retry-After"], "1");
 });
+
+test("chaos delays give back the in-flight slot so slow chaos cannot starve other tenants", async () => {
+  const { applyDelayRule } = await import("../src/modules/chaosEngine/rules/delay/delay.rule.js");
+  const middleware = createSelfRateLimit({ redis: { eval: async () => [1, 59] }, maxInFlight: 1 });
+  const slowReq = { ip: "192.0.2.1" };
+  const slowRes = response();
+  await middleware(slowReq, slowRes, () => {});
+  assert.equal(typeof slowReq.releaseAdmissionSlot, "function");
+
+  const log = console.log;
+  console.log = () => {};
+  const delayed = applyDelayRule({ config: { ms: 30 } }, slowReq, slowRes);
+  try {
+    let admitted = false;
+    await middleware({ ip: "192.0.2.2" }, response(), () => { admitted = true; });
+    assert.equal(admitted, true, "another tenant is admitted while the first request sleeps");
+  } finally {
+    await delayed;
+    console.log = log;
+  }
+  slowRes.emit("finish"); // releasing again must not underflow the counter
+  const third = response();
+  await middleware({ ip: "192.0.2.3" }, third, () => assert.fail("slot is held by the second request"));
+  assert.equal(third.statusCode, 429);
+});
