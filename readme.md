@@ -1,62 +1,66 @@
 # MockServer
 
-MockServer is the runtime data-plane for FluxMock. It receives project-scoped mock traffic, resolves the project key from the URL, loads the mock endpoint matching the request path, applies chaos rules, and returns a mocked response from that project.
+MockServer is the runtime data plane of FluxMock. It receives project-scoped mock traffic, resolves the project key from the URL, matches the request to one of the project's mock endpoints, applies chaos rules, and returns the templated mock response. Every request after project resolution is logged to Redis.
 
-This service is intentionally separate from the AppServer control plane. AppServer owns user auth, project metadata, endpoint configuration, and chaos rule definition. MockServer reads the project and endpoint configuration, applies the runtime behavior, and emits logs.
+AppServer (the control plane) owns users, projects, endpoints and chaos rule definitions in MongoDB. MockServer reads that configuration through a versioned Redis cache and never writes Mongo documents. For the full map of this repo see [APPMAP.md](APPMAP.md); for the whole system see [../SYSTEM_APPMAP.md](../SYSTEM_APPMAP.md).
 
 ---
 
 ## What this service does
 
-MockServer is responsible for:
+- serves `http://<host>/pk_<projectKey>/<mock path>` (the `pk_` prefix is part of the stored key)
+- resolves and validates the project (unknown → 404, inactive → 403, malformed key → 400)
+- matches method + path against the project's active endpoints, most specific pattern first (`/users/me` beats `/users/:id`)
+- loads project- and endpoint-scope chaos rules (an endpoint rule overrides the project rule of the same type)
+- applies chaos: delay, authFail, error, network, rateLimit, payload, dataSchema, availability, consistency
+- returns the endpoint's status, headers and templated JSON body
+- publishes one log event per request to Redis (live pub/sub + a durable stream that AppServer persists)
 
-- receiving HTTP requests on the mock domain
-- resolving the project from the project key in the URL
-- validating the project is active
-- matching request method + path to a configured endpoint
-- loading active chaos rules for the project and endpoint
-- applying chaos logic such as delay, error injection, payload mutation, rate limiting, etc.
-- returning the configured mock response
-- logging request/response metadata
-- streaming realtime logs through Socket.IO
-
-The core request flow is:
-
-1. request comes in
-2. project key is extracted from the URL
-3. project is resolved (MongoDB + Redis cache)
-4. endpoint is matched against the project configuration
-5. chaos rules are resolved and applied
-6. mock response is sent
-7. log is created and emitted
+It does **not** run Socket.IO, background workers, proxying/record-replay, chaos scheduling or rule priorities. The files for those exist as empty stubs (see "Not implemented" below).
 
 ---
 
-## Server architecture
+## Request pipeline (`src/app.js`)
 
-### Request lifecycle
+1. stamp `req._startTime`
+2. CORS: browser preflights (`OPTIONS` + `Access-Control-Request-Method`) are answered with 204 here; any other `OPTIONS` continues and can match an `OPTIONS` endpoint
+3. `GET /health` → `{"status":"ok","service":"MockServer"}` (no rate limit)
+4. admission control (`selfRateLimit`): 120 requests / 60 s per client IP (Redis), at most 100 in-flight requests per process; 503 if Redis is down
+5. body parsing: JSON and urlencoded, 64 kb limit
+6. project resolution (`projectResolution.middleware.js`)
+7. request-log listeners registered (`modules/logging/emit.js`)
+8. endpoint matching (`endpointResolution.middleware.js`)
+9. chaos rules (`chaosRuleResolution.middleware.js` → `modules/chaosEngine`)
+10. mock response: status, `responseHeaders`, templated body
+11. JSON error handler (`errorHandler.middleware.js`): every error is `{ "success": false, "message": "..." }`; malformed body → 400, body too large → 413, anything unexpected → 500 without internals or stack traces
 
-The current flow on the server side is roughly:
+### Templates
 
-- app starts in [src/server.js](src/server.js)
-- Express app is created in [src/app.js](src/app.js)
-- project key resolution runs in [src/middlewares/projectResolution.middleware.js](src/middlewares/projectResolution.middleware.js)
-- once the project is resolved, the route matching layer should identify the endpoint for the request
-- chaos rules are loaded from Redis and resolved in [src/modules/chaosEngine/resolver.js](src/modules/chaosEngine/resolver.js)
-- actual rule behavior is implemented in rule files under [src/modules/chaosEngine/rules](src/modules/chaosEngine/rules)
-- logs are recorded in [src/modules/logging](src/modules/logging)
-- realtime data is emitted through [src/modules/realtime](src/modules/realtime)
+Endpoint body templates are JSON with tokens inside string values:
 
-### Important architectural boundary
+| Token | Value |
+|---|---|
+| `{{params.<name>}}` | path parameter from the endpoint pattern (always a string) |
+| `{{faker.<path>}}` | a faker v10 value, e.g. `{{faker.person.fullName}}`, `{{faker.number.int}}` (functions are called without arguments) |
+| `{{query.<path>}}` | request query value |
+| `{{headers.<name>}}` | request header (case-insensitive) |
+| `{{body.<path>}}` | value from the parsed request body |
 
-MockServer is read-heavy for runtime traffic, and it does not own the source-of-truth project configuration. The source-of-truth lives in AppServer. MockServer mirrors the necessary Project model in MongoDB for resolution and request routing.
+A string that is exactly one token keeps the value's type (`"{{faker.number.int}}"` → a number). Tokens inside a longer string are interpolated as text. Unknown tokens are left as written.
 
-This means:
+### Chaos rules
 
-- AppServer creates/updates projects, endpoints, and rules
-- MockServer only reads and serves
-- Redis gives fast cached project resolution
-- MongoDB is the durable data source for project lookup
+Rules run in a fixed order: circuit breaker first, then delay → authFail → error → network → rateLimit → payload → dataSchema → availability → consistency. Each rule rolls its `probability`; the first rule that ends the request wins. The error rule accepts any status from 400 to 599. Rules that mutate the success response (payload, dataSchema, consistency) keep the endpoint's `responseHeaders`; injected errors do not. Chaos delays release the request's in-flight slot so slow chaos does not block other tenants. Details: [APPMAP.md §6](APPMAP.md).
+
+### Logging
+
+For every request after project resolution (including 404 endpoint misses, chaos responses, error-handler 500s, 403 inactive projects, and connections destroyed by network chaos), one Redis `MULTI` writes:
+
+- `PUBLISH project:<projectId>:requests <log>` (live traffic; AppServer forwards it over Socket.IO)
+- `XADD fluxmock:request-logs MAXLEN ~ 100000 * log <log>` (AppServer persists it to Mongo via a consumer group)
+- `LPUSH project:<projectId>:request-history` (last 5000, 15 min TTL) and, for matched endpoints, the 24 h counter ZSET
+
+Log payload: `{ id, projectId, endpointId, method, path, query, statusCode, responseTime, aborted, chaosApplied, chaosRules, timestamp }`. `aborted: true` with `statusCode: 0` means the connection closed without any HTTP response (network timeout/reset chaos, or the client hung up). Rate-limiter rejections, bad/unknown project keys and body-parser errors happen before a project is known and are not logged. Query strings are logged unredacted (`sanitize.js` is a stub).
 
 ---
 
@@ -64,128 +68,54 @@ This means:
 
 ```text
 MockServer/
-├── .env
-├── .gitignore
-├── package.json
-├── package-lock.json
-├── readme.md
-├── public/
-│   └── temp/
+├── package.json, package-lock.json, readme.md, APPMAP.md
 ├── src/
-│   ├── app.js
-│   ├── server.js
-│   ├── config/
-│   │   ├── constant.js
-│   │   ├── env.js
-│   │   ├── mongo.js
-│   │   └── redis.js
-│   ├── middlewares/
-│   │   ├── errorHandler.middleware.js
-│   │   ├── projectResolution.middleware.js
-│   │   └── selfRateLimit.middleware.js
-│   ├── models/
-│   │   └── Project.js
+│   ├── server.js                 entry: validate env → connect Mongo → ping Redis → listen
+│   ├── app.js                    Express app and the whole pipeline
+│   ├── config/                   constant.js (DB name), env.js, mongo.js (buildMongoUri), redis.js
+│   ├── middlewares/              selfRateLimit, projectResolution, endpointResolution,
+│   │                             chaosRuleResolution, errorHandler
+│   ├── models/                   Project, Endpoint, ChaosRule (read mirrors of AppServer's models)
+│   ├── services/                 runtimeCache.service.js (versioned Redis read-through cache)
 │   ├── modules/
-│   │   ├── apiKeyResolution/
-│   │   ├── chaosEngine/
-│   │   │   ├── engine.js
-│   │   │   ├── resolver.js
-│   │   │   ├── scheduleCheck.js
-│   │   │   └── rules/
-│   │   │       ├── authFail/
-│   │   │       ├── availability/
-│   │   │       ├── consistency/
-│   │   │       ├── dataSchema/
-│   │   │       ├── delay/
-│   │   │       ├── error/
-│   │   │       ├── network/
-│   │   │       ├── payload/
-│   │   │       └── rateLimit/
-│   │   ├── logging/
-│   │   │   ├── buildLogDoc.js
-│   │   │   ├── emit.js
-│   │   │   └── sanitize.js
-│   │   ├── proxy/
-│   │   │   ├── forward.js
-│   │   │   └── recordReplay.js
-│   │   ├── realtime/
-│   │   │   ├── socketServer.js
-│   │   │   └── streamConsumer.js
-│   │   ├── router/
-│   │   │   ├── cache.js
-│   │   │   ├── index.js
-│   │   │   └── matcher.js
-│   │   └── templating/
-│   │       └── resolveTemplate.js
-│   ├── utils/
-│   │   ├── ApiError.js
-│   │   ├── ApiResponse.js
-│   │   ├── asyncHandler.js
-│   │   ├── logger.js
-│   │   └── ...
-│   ├── workers/
-│   │   ├── chaosMonkey.worker.js
-│   │   ├── logRetention.worker.js
-│   │   └── scheduleEnforcer.worker.js
-│   └── ...
-└── node_modules/   
+│   │   ├── chaosEngine/          engine.js, resolver.js, chaosWait.js, redisCounter.js, rules/<type>/
+│   │   ├── logging/              buildLogDoc.js, emit.js
+│   │   ├── templating/           resolveTemplate.js, endpointResponse.js
+│   │   ├── proxy/, realtime/, router/   empty stubs
+│   ├── utils/                    ApiError.js (used), ApiResponse.js / asyncHandler.js (unused), logger.js (stub)
+│   └── workers/                  empty stubs
+└── tests/                        node:test suites + helpers/fakeRedis.js
 ```
+
+Empty stub files: `chaosEngine/scheduleCheck.js`, `logging/sanitize.js`, `proxy/forward.js`, `proxy/recordReplay.js`, `realtime/socketServer.js`, `realtime/streamConsumer.js`, `router/cache.js`, `router/index.js`, `router/matcher.js`, `utils/logger.js`, and the three `workers/*.worker.js`.
 
 ---
 
 ## Runtime dependencies
 
-The current project dependencies are defined in [package.json](package.json). The stack is:
+Used: express, cors, cookie-parser (mounted, cookies unused), dotenv, mongoose, ioredis, path-to-regexp, @faker-js/faker.
 
-- express — HTTP server and routing
-- cors — cross-origin handling
-- cookie-parser — cookie parsing
-- dotenv — env loading
-- mongoose — MongoDB access
-- ioredis — Redis client
-- socket.io — realtime log streaming
-- bullmq — background job processing
-- path-to-regexp — route matching patterns
-- undici — HTTP client support
-- luxon — time/date utilities
-- @faker-js/faker — templated mock payload generation
-- winston — structured logging
-- cloudinary — optional asset-related support
-
-Development dependencies:
-
-- Node.js `--watch` — local development reloading
+Installed but unused (reserved for the stub modules): socket.io, bullmq, undici, winston, luxon, cloudinary.
 
 ---
 
-## Installation
-
-From the MockServer folder:
+## Installation and running
 
 ```bash
 cd MockServer
 npm install
+npm run dev      # node --watch src/server.js
+npm start        # node src/server.js
+npm test         # node --test (no Mongo or Redis needed)
 ```
 
-Then start the server in development mode:
-
-```bash
-npm run dev
-```
-
-Production start:
-
-```bash
-npm start
-```
+MongoDB and Redis (≥ 5, for streams) must be reachable. Redis is effectively mandatory: if it is down, admission control fails closed and every request gets 503.
 
 ---
 
 ## Environment variables
 
-Create a .env file in the MockServer folder.
-
-Example:
+Create `MockServer/.env`:
 
 ```env
 PORT=9000
@@ -194,116 +124,45 @@ MONGODB_URI=mongodb://localhost:27017
 CORS_ORIGIN=http://localhost:3000
 ```
 
-### Meaning of each env
-
-- PORT
-  - port where MockServer listens
-  - default: 9000
-
-- REDIS_URL
-  - Redis connection string for cache and rate-limiting
-
-- MONGODB_URI
-  - MongoDB connection URI used by this service
-
-- CORS_ORIGIN
-  - allowed front-end origin for browser access
-
-The app also expects a Mongo database name defined in [src/config/constant.js](src/config/constant.js):
-
-```js
-export const MONGODB_DB_NAME = "fluxmock";
-```
-
-So the full Mongo connection is effectively:
-
-```text
-<MONGODB_URI>/<MONGODB_DB_NAME>
-```
+| Variable | Default | Notes |
+|---|---|---|
+| `PORT` | `9000` | listen port |
+| `REDIS_URL` | `redis://localhost:6379` | required when `NODE_ENV=production`; must be the same Redis AppServer uses |
+| `MONGODB_URI` | none, **always required** | base URI; the database `fluxmock` is inserted into the path, before any query string (`mongodb+srv://host/?retryWrites=true` → `mongodb+srv://host/fluxmock?retryWrites=true`); an existing DB path is replaced |
+| `CORS_ORIGIN` | `http://localhost:3000` | required in production; comma-separated list of allowed origins; `*` allows any origin |
+| `NODE_ENV` | none | `production` enables the stricter checks above |
+| `TRUSTED_PROXY_IPS` | none | comma-separated proxy IPs/CIDRs for `trust proxy`, so per-client limits use `X-Forwarded-For` |
+| `DNS_SERVERS` | none | comma-separated DNS servers for `mongodb+srv` SRV lookups |
 
 ---
 
-## Important runtime assumptions
+## Startup sequence
 
-### 1. Project key URL format
-
-MockServer expects a URL shaped like:
-
-```text
-/pk_<projectKey>/path/to/mock/route
-```
-
-Example:
-
-```text
-http://localhost:9000/pk_abc123/users/cart
-```
-
-The resolver strips the project key from the URL and keeps the remainder as the mock path.
-
-### 2. Project model is a read mirror
-
-The Project model in MockServer is a lightweight mirror of the project configuration created by AppServer. It does not own project creation; it only reads the project.
+1. `config/env.js` loads `.env`, applies defaults and validates required variables
+2. MongoDB connects (`config/mongo.js`); on failure the process exits
+3. a non-blocking `ping()` opens the lazy Redis connection (a failure is logged, not fatal)
+4. the Express app listens on `PORT`
 
 ---
 
-## Typical startup sequence
+## Local development
 
-When the app boots:
-
-1. dotenv loads environment variables
-2. MongoDB connects via [src/config/mongo.js](src/config/mongo.js)
-3. Redis connects via [src/config/redis.js](src/config/redis.js)
-4. the Express app listens on the configured port
-5. requests begin passing through project key resolution
-6. future runtime routing layer resolves endpoints and chaos logic
-
----
-
-## Local development setup
-
-You will typically run these services together:
-
-- MongoDB
-- Redis
-- AppServer
-- MockServer
-- frontend
-
-Example local setup:
+Run MongoDB, Redis, AppServer, MockServer and the FluxMock dashboard. Create a project and an endpoint in the dashboard, for example `GET /users/:id` with body `{"id":"{{params.id}}","name":"{{faker.person.fullName}}"}`, then:
 
 ```bash
-# in one terminal
-cd MockServer
-npm run dev
-
-# in another terminal
-cd AppServer
-npm run dev
-```
-
-Then open the frontend app and create a project using AppServer, then use the generated project key in a MockServer request like:
-
-```text
-http://localhost:9000/pk_<your_project_key>/users/cart
+curl http://localhost:9000/pk_<your_project_key>/users/42
 ```
 
 ---
 
 ## Notes for contributors
 
-- keep MockServer stateless in the request pipeline
-- keep project resolution and route matching separated
-- route matching should happen after project validation
-- chaos rules should be applied only after a valid endpoint is found
-- do not write new source-of-truth project config in MockServer; read it from AppServer or the mirrored Mongo collection
+- keep the request pipeline stateless; shared state lives in Redis
+- MockServer never writes source-of-truth config; AppServer owns MongoDB writes and invalidates the cache by bumping version keys
+- the models in `src/models` are byte-for-byte mirrors of AppServer's; change both together
+- the log payload and the `fluxmock:request-logs` stream are a contract with AppServer; only add fields
+- middlewares call services and models directly; there are no routes/controllers in this service
 
----
+### Not implemented
 
-## Notes on the Module Pattern (Backend)
-
-Applied consistently in both `app-backend` and `mock-server`:
-
-- Every module owns its own `routes` → `controller` → `service` → `validation` chain. Controllers never touch the database directly — only services do.
-- Modules import from `shared`/`config`/`utils`, never from each other's internals directly. If `webhooks` needs something from `projects`, it calls the `projects` service's exported function, not its internal files.
-- `index.js` in each module is the only file other parts of the app are allowed to import from — this keeps the module's internal structure free to change without breaking anything outside it.
+Socket.IO in MockServer, background workers, proxy/tunnel project types and record/replay, chaos scheduling and rule priorities, log redaction (`sanitize.js`), structured logging (`utils/logger.js`).
